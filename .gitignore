@@ -1,0 +1,35 @@
+# Secrets & local configs (NEVER commit)
+config.json
+.env
+*.env
+local.properties
+
+# Local databases & user data
+assistant_data.db
+*.db
+*.sqlite
+*.sqlite3
+
+# Generated outputs & caches
+my_ai_pro_outputs/
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+
+# Android / Gradle build artifacts
+.gradle/
+build/
+app/build/
+captures/
+*.apk
+*.aab
+*.keystore
+*.jks
+
+# IDE & OS files
+.idea/
+*.iml
+.DS_Store
+Thumbs.db
