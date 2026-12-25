@@ -375,20 +375,57 @@ def build_tools(store: MemoryStore, hf_token: str):
             return f"Web search error: {exc}"
 
     def search_images(query: str) -> str:
-        """Search the web for real public photos/images and return direct Markdown image links."""
+        """Search for real public photos/images (Wikipedia/Wikimedia first for cloud reliability, DuckDuckGo fallback)."""
+        lines = []
+        headers = {"User-Agent": "GOOGLY-Personal-AI/1.0 (https://github.com/Soham-Bose-IT/GOOGLY)"}
+        try:
+            resp = requests.get(
+                "https://en.wikipedia.org/w/api.php",
+                params={
+                    "action": "query",
+                    "generator": "search",
+                    "gsrsearch": query,
+                    "gsrlimit": 4,
+                    "prop": "pageimages|info",
+                    "piprop": "thumbnail",
+                    "pithumbsize": 900,
+                    "inprop": "url",
+                    "format": "json",
+                },
+                headers=headers,
+                timeout=10,
+            )
+            if resp.ok:
+                pages = resp.json().get("query", {}).get("pages", {})
+                ordered = sorted(pages.values(), key=lambda x: x.get("index", 999))
+                for page in ordered:
+                    img_url = (page.get("thumbnail", {}) or {}).get("source", "").strip()
+                    title = (page.get("title") or query).strip()
+                    page_url = (page.get("fullurl") or "").strip()
+                    if img_url and "svg" not in img_url.lower():
+                        md = "!" + "[" + title + "](" + img_url + ")"
+                        lines.append(f"{len(lines) + 1}. {md}\nSource: {page_url}")
+                    if len(lines) >= 3:
+                        break
+            if lines:
+                return "\n\n".join(lines)
+        except Exception:
+            pass
+
         try:
             with DDGS() as ddgs:
-                results = list(ddgs.images(query, max_results=3))
-            if not results:
-                return "No images found."
-            lines = []
-            for i, r in enumerate(results, 1):
+                results = list(ddgs.images(query, max_results=6))
+            for r in results:
                 title = (r.get("title") or query).strip()
                 img_url = (r.get("image") or "").strip()
                 page_url = (r.get("url") or "").strip()
-                if img_url:
-                    md = "!" + "[" + title + "](" + img_url + ")"
-                    lines.append(f"{i}. {md}\nSource: {page_url}")
+                low = (img_url + " " + page_url).lower()
+                if not img_url or "ytimg.com" in low or "youtube.com" in low:
+                    continue
+                md = "!" + "[" + title + "](" + img_url + ")"
+                lines.append(f"{len(lines) + 1}. {md}\nSource: {page_url}")
+                if len(lines) >= 3:
+                    break
             return "\n\n".join(lines) if lines else "No direct image links found."
         except Exception as exc:
             return f"Image search error: {exc}"
