@@ -1,4 +1,5 @@
 import json
+import os
 import math
 import re
 import sqlite3
@@ -38,6 +39,9 @@ MODEL_NAME = "gemini-3.1-flash-lite"
 
 
 def load_keys() -> tuple[str, str]:
+    env_gemini = os.environ.get("GEMINI_API_KEY", "").strip()
+    if env_gemini:
+        return env_gemini, os.environ.get("HF_TOKEN", "").strip()
     if CONFIG_FILE.exists():
         data = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
         if data.get("gemini_api_key"):
@@ -56,6 +60,20 @@ def load_keys() -> tuple[str, str]:
     )
     print("Saved both keys! You won't need to enter them again.\n")
     return gemini_key, hf_token
+
+def load_or_create_server_token() -> str:
+    """Return a strong server password stored in config.json (never hardcoded)."""
+    import secrets
+
+    data = {}
+    if CONFIG_FILE.exists():
+        data = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+    token = data.get("server_password", "").strip()
+    if not token:
+        token = secrets.token_urlsafe(24)
+        data["server_password"] = token
+        CONFIG_FILE.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    return token
 
 
 class MemoryStore:
@@ -355,6 +373,7 @@ def build_tools(store: MemoryStore, hf_token: str):
             )
         except Exception as exc:
             return f"Web search error: {exc}"
+
     def search_images(query: str) -> str:
         """Search the web for real public photos/images and return direct Markdown image links."""
         try:
@@ -384,45 +403,35 @@ def build_tools(store: MemoryStore, hf_token: str):
 
     def generate_image(prompt: str, filename: str = "generated_image") -> str:
         """Generate an image from a text description and save it as a PNG inside my_ai_pro_outputs."""
-        import time
-
         safe_name = Path(filename).stem + ".png"
         out_path = OUTPUT_DIR / safe_name
-        clean_prompt = " ".join(prompt.split())[:350]
-        encoded = quote(clean_prompt)
 
         errors = []
         if hf_token:
             hf_client = InferenceClient(api_key=hf_token)
             for model_id in ("black-forest-labs/FLUX.1-dev", "stabilityai/stable-diffusion-xl-base-1.0"):
                 try:
-                    image = hf_client.text_to_image(prompt=clean_prompt, model=model_id)
+                    image = hf_client.text_to_image(prompt=prompt, model=model_id)
                     image.save(str(out_path))
                     return f"Created image at: {out_path}"
                 except Exception as exc:
                     errors.append(f"{model_id}: {exc}")
 
-        urls = [
-            f"https://image.pollinations.ai/prompt/{encoded}?width=1024&height=1024&nologo=true&model=turbo",
-            f"https://image.pollinations.ai/prompt/{encoded}?width=1024&height=1024&nologo=true",
-            f"https://image.pollinations.ai/prompt/{encoded}?width=768&height=768&nologo=true&model=flux",
-        ]
-        for attempt, url in enumerate(urls, 1):
-            try:
-                resp = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=60)
-                resp.raise_for_status()
-                if "image" not in resp.headers.get("Content-Type", ""):
-                    raise ValueError(f"Unexpected response type: {resp.headers.get('Content-Type')}")
-                out_path.write_bytes(resp.content)
-                return f"Created image at: {out_path}"
-            except Exception as exc:
-                errors.append(f"Pollinations try {attempt}: {exc}")
-                if attempt < len(urls):
-                    time.sleep(3)
+        try:
+            url = f"https://image.pollinations.ai/prompt/{quote(prompt)}?width=1024&height=1024&nologo=true"
+            resp = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=60)
+            resp.raise_for_status()
+            if "image" not in resp.headers.get("Content-Type", ""):
+                raise ValueError(f"Unexpected response type: {resp.headers.get('Content-Type')}")
+            out_path.write_bytes(resp.content)
+            return f"Created image at: {out_path}"
+        except Exception as exc:
+            errors.append(f"Pollinations: {exc}")
 
         err_msg = "Image generation failed: " + " | ".join(errors)
         print(f"[Debug] {err_msg}")
         return err_msg
+
     def create_pdf(
         filename: str,
         title: str,
@@ -1087,7 +1096,7 @@ class AssistantEngine:
             "- Understand every query in detail and search the web thoroughly with `search_web` (multiple queries if needed) for current facts or research.\n"
             "- Use `search_documents` whenever the user asks about uploaded files.\n"
             "- Use `save_memory` when the user shares preferences, goals, or personal facts worth remembering across ALL chats.\n"
-	    "- Use `search_images` when the user asks to show, find, or see real photos/images of people, places, or things from the web, and include the returned ![title](url) links verbatim in your reply.\n"
+            "- Use `search_images` when the user asks to show, find, or see real photos/images of people, places, or things from the web, and include the returned !" + "[title](url) links verbatim in your reply.\n"
             "- Use `generate_image` when the user asks to create, draw, or generate a picture or image.\n"
             "- Use `create_pdf` with rich structure: '## Section' headings, '### Subheadings', Markdown tables ('| Col | Col |'), '**bold**' lead-ins, '- bullets', '```code/formulas```', and '> Key takeaway' callout boxes (and optionally generate a diagram with `generate_image` first and pass its path as `image_path`!) when asked for high-quality PDFs.\n"
             "- Use `create_powerpoint` with a JSON array of varied slide layouts ('cards', 'process', 'table', and 'split')—never repeat the same layout on every slide or repeat the slide title as a bullet!\n\n"
@@ -1189,16 +1198,29 @@ def run_cli() -> None:
 
 
 def run_server() -> None:
+    import secrets
     import uvicorn
+    from fastapi import Depends, Header
 
+    server_token = os.environ.get("GOOGLY_SERVER_PASSWORD", "").strip() or ("" if os.environ.get("RENDER") else load_or_create_server_token())
     engine = AssistantEngine()
     app = FastAPI(title="Personal AI Assistant API", version="2.0.0")
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=["*"],
-        allow_methods=["*"],
-        allow_headers=["*"],
+        allow_origins=[],
+        allow_methods=["GET", "POST", "DELETE"],
+        allow_headers=["Content-Type", "X-Googly-Key"],
     )
+
+    def verify_key(x_googly_key: str = Header(default="")) -> None:
+        if server_token and not secrets.compare_digest(x_googly_key, server_token):
+            raise HTTPException(status_code=401, detail="Unauthorized: invalid or missing server password.")
+
+    if server_token:
+        print("\n" + "=" * 54)
+        print("  GOOGLY Server Password (keep private!):")
+        print(f"  {server_token}")
+        print("=" * 54 + "\n")
 
     class ChatRequest(BaseModel):
         message: str = ""
@@ -1207,36 +1229,36 @@ def run_server() -> None:
         attachment_mime: str | None = None
         attachment_name: str | None = None
 
-    @app.get("/health")
+    @app.get("/health", dependencies=[Depends(verify_key)])
     def health() -> dict[str, str]:
         return {"status": "ok"}
 
-    @app.get("/conversations")
+    @app.get("/conversations", dependencies=[Depends(verify_key)])
     def list_conversations() -> dict:
         return {"conversations": engine.store.list_conversations()}
 
-    @app.post("/conversations")
+    @app.post("/conversations", dependencies=[Depends(verify_key)])
     def create_conversation() -> dict:
         return engine.store.create_conversation("New Chat")
 
-    @app.get("/conversations/{conversation_id}/messages")
+    @app.get("/conversations/{conversation_id}/messages", dependencies=[Depends(verify_key)])
     def get_conversation_messages(conversation_id: int) -> dict:
         if engine.store.get_conversation(conversation_id) is None:
             raise HTTPException(status_code=404, detail="Conversation not found.")
         return {"messages": engine.store.get_conversation_messages(conversation_id)}
 
-    @app.delete("/conversations/{conversation_id}")
+    @app.delete("/conversations/{conversation_id}", dependencies=[Depends(verify_key)])
     def delete_conversation(conversation_id: int) -> dict:
         deleted = engine.store.delete_conversation(conversation_id)
         if not deleted:
             raise HTTPException(status_code=404, detail="Conversation not found.")
         return {"deleted": True}
 
-    @app.get("/memories")
+    @app.get("/memories", dependencies=[Depends(verify_key)])
     def get_memories() -> dict:
         return {"memories": engine.store.list_memories()}
 
-    @app.post("/chat")
+    @app.post("/chat", dependencies=[Depends(verify_key)])
     def chat(req: ChatRequest) -> dict:
         if not req.message.strip() and not req.attachment_base64:
             raise HTTPException(status_code=400, detail="Message or attachment is required.")
@@ -1249,7 +1271,7 @@ def run_server() -> None:
         )
         return {"reply": reply, "conversation_id": conv_id, "title": title}
 
-    @app.post("/upload")
+    @app.post("/upload", dependencies=[Depends(verify_key)])
     async def upload(file: UploadFile = File(...)) -> dict[str, str]:
         suffix = Path(file.filename or "doc.txt").suffix
         with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
@@ -1261,8 +1283,7 @@ def run_server() -> None:
         finally:
             tmp_path.unlink(missing_ok=True)
 
-    uvicorn.run(app, host="0.0.0.0", port=8000)
-
+    uvicorn.run(app, host="0.0.0.0", port=int(os.environ.get("PORT", "8000")))
 
 if __name__ == "__main__":
     if "--server" in sys.argv:
