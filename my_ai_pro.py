@@ -452,19 +452,34 @@ def build_tools(store: MemoryStore, hf_token: str):
         return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
     def search_web(query: str) -> str:
-        """Search the internet for answers, facts, and research (DuckDuckGo first, Wikipedia API fallback for cloud reliability)."""
-        try:
-            with DDGS() as ddgs:
-                results = list(ddgs.text(query, max_results=6))
-            if results:
-                return "\n\n".join(
-                    f"{i}. {r.get('title', '')}\nURL: {r.get('href', '')}\n{r.get('body', '')}"
-                    for i, r in enumerate(results, 1)
+        """Search the live web (Tavily API if configured -> Wikipedia API -> DuckDuckGo fallback)."""
+        tavily_key = os.environ.get("TAVILY_API_KEY", "").strip()
+        if tavily_key:
+            try:
+                resp = requests.post(
+                    "https://api.tavily.com/search",
+                    json={
+                        "api_key": tavily_key,
+                        "query": query,
+                        "search_depth": "basic",
+                        "max_results": 5,
+                    },
+                    timeout=10,
                 )
-            print(f"[search_web] DuckDuckGo returned 0 results for {query!r}, trying Wikipedia fallback.", flush=True)
-        except Exception as exc:
-            print(f"[search_web] DuckDuckGo error for {query!r}: {exc} — trying Wikipedia fallback.", flush=True)
+                if resp.ok:
+                    results = resp.json().get("results", [])
+                    if results:
+                        print(f"[search_web] Tavily returned {len(results)} result(s) for {query!r}", flush=True)
+                        return "\n\n".join(
+                            f"{i}. {r.get('title', '')}\nURL: {r.get('url', '')}\n{r.get('content', '')}"
+                            for i, r in enumerate(results, 1)
+                        )
+                else:
+                    print(f"[search_web] Tavily HTTP {resp.status_code} for {query!r}", flush=True)
+            except Exception as exc:
+                print(f"[search_web] Tavily error for {query!r}: {exc}", flush=True)
 
+        # Fast, cloud-friendly Wikipedia API (never hangs or blocks Render IPs)
         headers = {"User-Agent": "GOOGLY-Personal-AI/1.0 (https://github.com/Soham-Bose-IT/GOOGLY)"}
         try:
             resp = requests.get(
@@ -477,12 +492,12 @@ def build_tools(store: MemoryStore, hf_token: str):
                     "format": "json",
                 },
                 headers=headers,
-                timeout=10,
+                timeout=8,
             )
             if resp.ok:
                 hits = resp.json().get("query", {}).get("search", [])
                 if hits:
-                    print(f"[search_web] Wikipedia fallback returned {len(hits)} result(s) for {query!r}", flush=True)
+                    print(f"[search_web] Wikipedia returned {len(hits)} result(s) for {query!r}", flush=True)
                     lines = []
                     for i, h in enumerate(hits, 1):
                         title = (h.get("title") or query).strip()
@@ -491,7 +506,20 @@ def build_tools(store: MemoryStore, hf_token: str):
                         lines.append(f"{i}. {title}\nURL: {url}\n{snippet}")
                     return "\n\n".join(lines)
         except Exception as exc:
-            print(f"[search_web] Wikipedia fallback error for {query!r}: {exc}", flush=True)
+            print(f"[search_web] Wikipedia error for {query!r}: {exc}", flush=True)
+
+        # Last fallback: DuckDuckGo
+        try:
+            with DDGS(timeout=6) as ddgs:
+                results = list(ddgs.text(query, max_results=5))
+            if results:
+                return "\n\n".join(
+                    f"{i}. {r.get('title', '')}\nURL: {r.get('href', '')}\n{r.get('body', '')}"
+                    for i, r in enumerate(results, 1)
+                )
+        except Exception as exc:
+            print(f"[search_web] DuckDuckGo fallback error for {query!r}: {exc}", flush=True)
+
         return "No web results found."
 
     def search_images(query: str) -> str:
@@ -1247,7 +1275,9 @@ class AssistantEngine:
         other_chats = self.store.recent_other_chat_titles(conversation_id, limit=5)
         other_chats_text = ", ".join(other_chats) if other_chats else "None yet."
 
+        today_str = datetime.now(timezone.utc).strftime("%B %d, %Y")
         system_prompt = (
+            f"Today's date is {today_str} (UTC). Always use live `search_web` results for current officeholders, news, prices, or events after 2025.\n"
             "You are GOOGLY, a brilliant, warm, and adaptable personal AI assistant. "
             "Match the user's tone and relationship style naturally: if they are formal and respectful, be polite and respectful; "
             "if they talk casually like a friend, bro, or bhai, match that friendly warmth naturally while staying helpful and accurate.\n"
