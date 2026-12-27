@@ -452,18 +452,47 @@ def build_tools(store: MemoryStore, hf_token: str):
         return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
     def search_web(query: str) -> str:
-        """Search the internet thoroughly for up-to-date answers, facts, and research."""
+        """Search the internet for answers, facts, and research (DuckDuckGo first, Wikipedia API fallback for cloud reliability)."""
         try:
             with DDGS() as ddgs:
                 results = list(ddgs.text(query, max_results=6))
-            if not results:
-                return "No web results found."
-            return "\n\n".join(
-                f"{i}. {r.get('title', '')}\nURL: {r.get('href', '')}\n{r.get('body', '')}"
-                for i, r in enumerate(results, 1)
-            )
+            if results:
+                return "\n\n".join(
+                    f"{i}. {r.get('title', '')}\nURL: {r.get('href', '')}\n{r.get('body', '')}"
+                    for i, r in enumerate(results, 1)
+                )
+            print(f"[search_web] DuckDuckGo returned 0 results for {query!r}, trying Wikipedia fallback.", flush=True)
         except Exception as exc:
-            return f"Web search error: {exc}"
+            print(f"[search_web] DuckDuckGo error for {query!r}: {exc} — trying Wikipedia fallback.", flush=True)
+
+        headers = {"User-Agent": "GOOGLY-Personal-AI/1.0 (https://github.com/Soham-Bose-IT/GOOGLY)"}
+        try:
+            resp = requests.get(
+                "https://en.wikipedia.org/w/api.php",
+                params={
+                    "action": "query",
+                    "list": "search",
+                    "srsearch": query,
+                    "srlimit": 4,
+                    "format": "json",
+                },
+                headers=headers,
+                timeout=10,
+            )
+            if resp.ok:
+                hits = resp.json().get("query", {}).get("search", [])
+                if hits:
+                    print(f"[search_web] Wikipedia fallback returned {len(hits)} result(s) for {query!r}", flush=True)
+                    lines = []
+                    for i, h in enumerate(hits, 1):
+                        title = (h.get("title") or query).strip()
+                        snippet = re.sub(r"<[^>]+>", "", (h.get("snippet") or "")).strip()
+                        url = f"https://en.wikipedia.org/wiki/{quote(title.replace(' ', '_'))}"
+                        lines.append(f"{i}. {title}\nURL: {url}\n{snippet}")
+                    return "\n\n".join(lines)
+        except Exception as exc:
+            print(f"[search_web] Wikipedia fallback error for {query!r}: {exc}", flush=True)
+        return "No web results found."
 
     def search_images(query: str) -> str:
         """Search for real public photos/images (Wikipedia/Wikimedia first for cloud reliability, DuckDuckGo fallback)."""
@@ -1228,6 +1257,8 @@ class AssistantEngine:
             "- Use `save_memory` when the user shares preferences, goals, or personal facts worth remembering across ALL chats.\n"
             "- Use `search_images` when the user asks to show, find, or see real photos/images of people, places, or things from the web. Paste the exact returned !" + "[title](url) image links verbatim in your reply — never replace them with webpage or category links.\n"
             "- Always write math formulas in clean plain-text Unicode (e.g., V = πr²h, A = 2πrh + 2πr², O(n²)) — never use raw LaTeX like $...$, $$...$$, or \\pi.\n"
+            "- In normal chat replies, never output Markdown pipe tables (| col | col |) or | :--- | separators — use clean labeled bullet points instead. Reserve Markdown tables only for `create_pdf`.\n"
+            "- For people, places, or alternate names/aliases, if live web results are sparse, answer confidently from Wikipedia snippets and established general knowledge without needless apologies.\n"
             "- Use `generate_image` when the user asks to create, draw, or generate a picture or image.\n"
             "- Use `create_pdf` with rich structure: '## Section' headings, '### Subheadings', Markdown tables ('| Col | Col |'), '**bold**' lead-ins, '- bullets', '```code/formulas```', and '> Key takeaway' callout boxes (and optionally generate a diagram with `generate_image` first and pass its path as `image_path`!) when asked for high-quality PDFs.\n"
             "- Use `create_powerpoint` with a JSON array of varied slide layouts ('cards', 'process', 'table', and 'split')—never repeat the same layout on every slide or repeat the slide title as a bullet!\n\n"
