@@ -79,69 +79,136 @@ def load_or_create_server_token() -> str:
 class MemoryStore:
     def __init__(self, db_path: Path) -> None:
         self.db_path = db_path
-        with self._conn() as conn:
-            conn.executescript(
-                """
-                CREATE TABLE IF NOT EXISTS conversations (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    title TEXT NOT NULL,
-                    created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS messages (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    conversation_id INTEGER,
-                    role TEXT NOT NULL,
-                    content TEXT NOT NULL,
-                    created_at TEXT NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS memories (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    fact TEXT NOT NULL UNIQUE,
-                    created_at TEXT NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS doc_chunks (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    filename TEXT NOT NULL,
-                    chunk_index INTEGER NOT NULL,
-                    content TEXT NOT NULL
-                );
-                """
-            )
-            # Safely migrate older single-chat databases without losing messages
-            cols = [r["name"] for r in conn.execute("PRAGMA table_info(messages)").fetchall()]
-            if "conversation_id" not in cols:
-                conn.execute("ALTER TABLE messages ADD COLUMN conversation_id INTEGER")
-
-            orphan_count = conn.execute(
-                "SELECT COUNT(*) AS c FROM messages WHERE conversation_id IS NULL"
-            ).fetchone()["c"]
-            if orphan_count > 0:
-                now = datetime.now(timezone.utc).isoformat()
-                cur = conn.execute(
-                    "INSERT INTO conversations (title, created_at, updated_at) VALUES (?, ?, ?)",
-                    ("Previous Chat", now, now),
-                )
-                legacy_id = cur.lastrowid
+        self.database_url = os.environ.get("DATABASE_URL", "").strip()
+        self.use_postgres = bool(self.database_url)
+        if self.use_postgres:
+            if self.database_url.startswith("postgres://"):
+                self.database_url = "postgresql://" + self.database_url[len("postgres://"):]
+            import psycopg
+            from psycopg.rows import dict_row
+            self._psycopg = psycopg
+            self._dict_row = dict_row
+            print("[MemoryStore] Using persistent PostgreSQL database (DATABASE_URL).", flush=True)
+            with self._conn() as conn:
                 conn.execute(
-                    "UPDATE messages SET conversation_id = ? WHERE conversation_id IS NULL",
-                    (legacy_id,),
+                    """
+                    CREATE TABLE IF NOT EXISTS conversations (
+                        id SERIAL PRIMARY KEY,
+                        title TEXT NOT NULL,
+                        created_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL
+                    )
+                    """
                 )
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS messages (
+                        id SERIAL PRIMARY KEY,
+                        conversation_id INTEGER,
+                        role TEXT NOT NULL,
+                        content TEXT NOT NULL,
+                        created_at TEXT NOT NULL
+                    )
+                    """
+                )
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS memories (
+                        id SERIAL PRIMARY KEY,
+                        fact TEXT NOT NULL UNIQUE,
+                        created_at TEXT NOT NULL
+                    )
+                    """
+                )
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS doc_chunks (
+                        id SERIAL PRIMARY KEY,
+                        filename TEXT NOT NULL,
+                        chunk_index INTEGER NOT NULL,
+                        content TEXT NOT NULL
+                    )
+                    """
+                )
+                conn.commit()
+        else:
+            print(f"[MemoryStore] Using local SQLite database ({self.db_path}).", flush=True)
+            with self._conn() as conn:
+                conn.executescript(
+                    """
+                    CREATE TABLE IF NOT EXISTS conversations (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        title TEXT NOT NULL,
+                        created_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL
+                    );
+                    CREATE TABLE IF NOT EXISTS messages (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        conversation_id INTEGER,
+                        role TEXT NOT NULL,
+                        content TEXT NOT NULL,
+                        created_at TEXT NOT NULL
+                    );
+                    CREATE TABLE IF NOT EXISTS memories (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        fact TEXT NOT NULL UNIQUE,
+                        created_at TEXT NOT NULL
+                    );
+                    CREATE TABLE IF NOT EXISTS doc_chunks (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        filename TEXT NOT NULL,
+                        chunk_index INTEGER NOT NULL,
+                        content TEXT NOT NULL
+                    );
+                    """
+                )
+                # Safely migrate older single-chat databases without losing messages
+                cols = [r["name"] for r in conn.execute("PRAGMA table_info(messages)").fetchall()]
+                if "conversation_id" not in cols:
+                    conn.execute("ALTER TABLE messages ADD COLUMN conversation_id INTEGER")
 
-    def _conn(self) -> sqlite3.Connection:
+                orphan_count = conn.execute(
+                    "SELECT COUNT(*) AS c FROM messages WHERE conversation_id IS NULL"
+                ).fetchone()["c"]
+                if orphan_count > 0:
+                    now = datetime.now(timezone.utc).isoformat()
+                    cur = conn.execute(
+                        "INSERT INTO conversations (title, created_at, updated_at) VALUES (?, ?, ?)",
+                        ("Previous Chat", now, now),
+                    )
+                    legacy_id = cur.lastrowid
+                    conn.execute(
+                        "UPDATE messages SET conversation_id = ? WHERE conversation_id IS NULL",
+                        (legacy_id,),
+                    )
+
+    def _conn(self):
+        if self.use_postgres:
+            return self._psycopg.connect(self.database_url, row_factory=self._dict_row)
         conn = sqlite3.connect(self.db_path)
         conn.row_factory = sqlite3.Row
         return conn
+
+    def _q(self, sql: str) -> str:
+        return sql.replace("?", "%s") if self.use_postgres else sql
 
     def create_conversation(self, title: str = "New Chat") -> dict:
         now = datetime.now(timezone.utc).isoformat()
         clean_title = (title or "New Chat").strip()[:60] or "New Chat"
         with self._conn() as conn:
-            cur = conn.execute(
-                "INSERT INTO conversations (title, created_at, updated_at) VALUES (?, ?, ?)",
-                (clean_title, now, now),
-            )
-            conv_id = cur.lastrowid
+            if self.use_postgres:
+                row = conn.execute(
+                    "INSERT INTO conversations (title, created_at, updated_at) VALUES (%s, %s, %s) RETURNING id",
+                    (clean_title, now, now),
+                ).fetchone()
+                conv_id = row["id"]
+                conn.commit()
+            else:
+                cur = conn.execute(
+                    "INSERT INTO conversations (title, created_at, updated_at) VALUES (?, ?, ?)",
+                    (clean_title, now, now),
+                )
+                conv_id = cur.lastrowid
         return {
             "id": conv_id,
             "title": clean_title,
@@ -152,15 +219,17 @@ class MemoryStore:
     def list_conversations(self, limit: int = 50) -> list[dict]:
         with self._conn() as conn:
             rows = conn.execute(
-                """
-                SELECT c.id, c.title, c.created_at, c.updated_at,
-                       COUNT(m.id) AS message_count
-                FROM conversations c
-                LEFT JOIN messages m ON m.conversation_id = c.id
-                GROUP BY c.id
-                ORDER BY c.updated_at DESC, c.id DESC
-                LIMIT ?
-                """,
+                self._q(
+                    """
+                    SELECT c.id, c.title, c.created_at, c.updated_at,
+                           COUNT(m.id) AS message_count
+                    FROM conversations c
+                    LEFT JOIN messages m ON m.conversation_id = c.id
+                    GROUP BY c.id
+                    ORDER BY c.updated_at DESC, c.id DESC
+                    LIMIT ?
+                    """
+                ),
                 (limit,),
             ).fetchall()
         return [dict(r) for r in rows]
@@ -168,7 +237,7 @@ class MemoryStore:
     def get_conversation(self, conversation_id: int) -> dict | None:
         with self._conn() as conn:
             row = conn.execute(
-                "SELECT id, title, created_at, updated_at FROM conversations WHERE id = ?",
+                self._q("SELECT id, title, created_at, updated_at FROM conversations WHERE id = ?"),
                 (conversation_id,),
             ).fetchone()
         return dict(row) if row else None
@@ -178,45 +247,58 @@ class MemoryStore:
         now = datetime.now(timezone.utc).isoformat()
         with self._conn() as conn:
             conn.execute(
-                "UPDATE conversations SET title = ?, updated_at = ? WHERE id = ?",
+                self._q("UPDATE conversations SET title = ?, updated_at = ? WHERE id = ?"),
                 (clean_title, now, conversation_id),
             )
+            if self.use_postgres:
+                conn.commit()
 
     def delete_conversation(self, conversation_id: int) -> bool:
         with self._conn() as conn:
-            conn.execute("DELETE FROM messages WHERE conversation_id = ?", (conversation_id,))
-            cur = conn.execute("DELETE FROM conversations WHERE id = ?", (conversation_id,))
+            conn.execute(self._q("DELETE FROM messages WHERE conversation_id = ?"), (conversation_id,))
+            cur = conn.execute(self._q("DELETE FROM conversations WHERE id = ?"), (conversation_id,))
+            if self.use_postgres:
+                conn.commit()
             return cur.rowcount > 0
 
     def add_message(self, role: str, content: str, conversation_id: int | None = None) -> int:
         now = datetime.now(timezone.utc).isoformat()
         with self._conn() as conn:
             if conversation_id is None:
-                cur = conn.execute(
-                    "INSERT INTO conversations (title, created_at, updated_at) VALUES (?, ?, ?)",
-                    ("New Chat", now, now),
-                )
-                conversation_id = cur.lastrowid
+                if self.use_postgres:
+                    row = conn.execute(
+                        "INSERT INTO conversations (title, created_at, updated_at) VALUES (%s, %s, %s) RETURNING id",
+                        ("New Chat", now, now),
+                    ).fetchone()
+                    conversation_id = row["id"]
+                else:
+                    cur = conn.execute(
+                        "INSERT INTO conversations (title, created_at, updated_at) VALUES (?, ?, ?)",
+                        ("New Chat", now, now),
+                    )
+                    conversation_id = cur.lastrowid
             conn.execute(
-                "INSERT INTO messages (conversation_id, role, content, created_at) VALUES (?, ?, ?, ?)",
+                self._q("INSERT INTO messages (conversation_id, role, content, created_at) VALUES (?, ?, ?, ?)"),
                 (conversation_id, role, content, now),
             )
             conn.execute(
-                "UPDATE conversations SET updated_at = ? WHERE id = ?",
+                self._q("UPDATE conversations SET updated_at = ? WHERE id = ?"),
                 (now, conversation_id),
             )
+            if self.use_postgres:
+                conn.commit()
         return int(conversation_id)
 
     def recent_messages(self, limit: int = 20, conversation_id: int | None = None) -> list[dict]:
         with self._conn() as conn:
             if conversation_id is None:
                 rows = conn.execute(
-                    "SELECT role, content, created_at FROM messages ORDER BY id DESC LIMIT ?",
+                    self._q("SELECT role, content, created_at FROM messages ORDER BY id DESC LIMIT ?"),
                     (limit,),
                 ).fetchall()
             else:
                 rows = conn.execute(
-                    "SELECT role, content, created_at FROM messages WHERE conversation_id = ? ORDER BY id DESC LIMIT ?",
+                    self._q("SELECT role, content, created_at FROM messages WHERE conversation_id = ? ORDER BY id DESC LIMIT ?"),
                     (conversation_id, limit),
                 ).fetchall()
         return [dict(r) for r in reversed(rows)]
@@ -224,7 +306,7 @@ class MemoryStore:
     def get_conversation_messages(self, conversation_id: int) -> list[dict]:
         with self._conn() as conn:
             rows = conn.execute(
-                "SELECT role, content, created_at FROM messages WHERE conversation_id = ? ORDER BY id ASC",
+                self._q("SELECT role, content, created_at FROM messages WHERE conversation_id = ? ORDER BY id ASC"),
                 (conversation_id,),
             ).fetchall()
         return [dict(r) for r in rows]
@@ -233,12 +315,12 @@ class MemoryStore:
         with self._conn() as conn:
             if exclude_id is None:
                 rows = conn.execute(
-                    "SELECT title FROM conversations ORDER BY updated_at DESC LIMIT ?",
+                    self._q("SELECT title FROM conversations ORDER BY updated_at DESC LIMIT ?"),
                     (limit,),
                 ).fetchall()
             else:
                 rows = conn.execute(
-                    "SELECT title FROM conversations WHERE id != ? ORDER BY updated_at DESC LIMIT ?",
+                    self._q("SELECT title FROM conversations WHERE id != ? ORDER BY updated_at DESC LIMIT ?"),
                     (exclude_id, limit),
                 ).fetchall()
         return [r["title"] for r in rows if r["title"] and r["title"] != "New Chat"]
@@ -246,10 +328,17 @@ class MemoryStore:
     def save_memory(self, fact: str) -> bool:
         now = datetime.now(timezone.utc).isoformat()
         with self._conn() as conn:
-            cur = conn.execute(
-                "INSERT OR IGNORE INTO memories (fact, created_at) VALUES (?, ?)",
-                (fact.strip(), now),
-            )
+            if self.use_postgres:
+                cur = conn.execute(
+                    "INSERT INTO memories (fact, created_at) VALUES (%s, %s) ON CONFLICT (fact) DO NOTHING",
+                    (fact.strip(), now),
+                )
+                conn.commit()
+            else:
+                cur = conn.execute(
+                    "INSERT OR IGNORE INTO memories (fact, created_at) VALUES (?, ?)",
+                    (fact.strip(), now),
+                )
             return cur.rowcount > 0
 
     def list_memories(self) -> list[str]:
@@ -274,12 +363,14 @@ class MemoryStore:
 
         chunks = [text[i : i + 900] for i in range(0, len(text), 750)]
         with self._conn() as conn:
-            conn.execute("DELETE FROM doc_chunks WHERE filename = ?", (path.name,))
+            conn.execute(self._q("DELETE FROM doc_chunks WHERE filename = ?"), (path.name,))
             for idx, chunk in enumerate(chunks):
                 conn.execute(
-                    "INSERT INTO doc_chunks (filename, chunk_index, content) VALUES (?, ?, ?)",
+                    self._q("INSERT INTO doc_chunks (filename, chunk_index, content) VALUES (?, ?, ?)"),
                     (path.name, idx, chunk),
                 )
+            if self.use_postgres:
+                conn.commit()
         return f"Loaded '{path.name}' ({len(chunks)} searchable sections)."
 
     def search_docs(self, query: str, top_k: int = 4) -> str:
@@ -408,9 +499,11 @@ def build_tools(store: MemoryStore, hf_token: str):
                     if len(lines) >= 3:
                         break
             if lines:
+                print(f"[search_images] Wikipedia returned {len(lines)} image(s) for {query!r}", flush=True)
                 return "\n\n".join(lines)
-        except Exception:
-            pass
+            print(f"[search_images] Wikipedia returned 0 images (HTTP {resp.status_code}) for {query!r}", flush=True)
+        except Exception as exc:
+            print(f"[search_images] Wikipedia error for {query!r}: {exc}", flush=True)
 
         try:
             with DDGS() as ddgs:
@@ -1133,7 +1226,8 @@ class AssistantEngine:
             "- Understand every query in detail and search the web thoroughly with `search_web` (multiple queries if needed) for current facts or research.\n"
             "- Use `search_documents` whenever the user asks about uploaded files.\n"
             "- Use `save_memory` when the user shares preferences, goals, or personal facts worth remembering across ALL chats.\n"
-            "- Use `search_images` when the user asks to show, find, or see real photos/images of people, places, or things from the web, and include the returned !" + "[title](url) links verbatim in your reply.\n"
+            "- Use `search_images` when the user asks to show, find, or see real photos/images of people, places, or things from the web. Paste the exact returned !" + "[title](url) image links verbatim in your reply — never replace them with webpage or category links.\n"
+            "- Always write math formulas in clean plain-text Unicode (e.g., V = πr²h, A = 2πrh + 2πr², O(n²)) — never use raw LaTeX like $...$, $$...$$, or \\pi.\n"
             "- Use `generate_image` when the user asks to create, draw, or generate a picture or image.\n"
             "- Use `create_pdf` with rich structure: '## Section' headings, '### Subheadings', Markdown tables ('| Col | Col |'), '**bold**' lead-ins, '- bullets', '```code/formulas```', and '> Key takeaway' callout boxes (and optionally generate a diagram with `generate_image` first and pass its path as `image_path`!) when asked for high-quality PDFs.\n"
             "- Use `create_powerpoint` with a JSON array of varied slide layouts ('cards', 'process', 'table', and 'split')—never repeat the same layout on every slide or repeat the slide title as a bullet!\n\n"
