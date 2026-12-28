@@ -1394,7 +1394,7 @@ def run_server() -> None:
     import uvicorn
     from fastapi import Depends, Header
 
-    server_token = os.environ.get("GOOGLY_SERVER_PASSWORD", "").strip() or ("" if os.environ.get("RENDER") else load_or_create_server_token())
+    server_token = os.environ.get("GOOGLY_API_KEY", "").strip() or ("" if os.environ.get("RENDER") else load_or_create_server_token())
     engine = AssistantEngine()
     app = FastAPI(title="Personal AI Assistant API", version="2.0.0")
     app.add_middleware(
@@ -1421,7 +1421,7 @@ def run_server() -> None:
         attachment_mime: str | None = None
         attachment_name: str | None = None
 
-    @app.get("/health", dependencies=[Depends(verify_key)])
+    @app.get("/health")
     def health() -> dict[str, str]:
         return {"status": "ok"}
 
