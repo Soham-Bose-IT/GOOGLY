@@ -544,7 +544,7 @@ def build_tools(store: MemoryStore, hf_token: str):
                     for item in t_resp.json().get("images", []) or []:
                         img_url = (item.get("url", "") if isinstance(item, dict) else str(item)).strip()
                         low = img_url.lower()
-                        if not img_url.startswith("http") or "svg" in low or "ytimg.com" in low or "youtube.com" in low or "fbsbx.com" in low or "fbcdn.net" in low:
+                        if not img_url.startswith("http") or any(bad in low for bad in ("svg", "ytimg.com", "youtube.com", "lookaside.", "fbsbx.com", "fbcdn.net", "cdninstagram.com")):
                             continue
                         md = "!" + "[" + query + "](" + img_url + ")"
                         lines.append(f"{len(lines) + 1}. {md}\nSource: Tavily Web Images")
