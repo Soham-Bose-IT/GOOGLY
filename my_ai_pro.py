@@ -523,44 +523,9 @@ def build_tools(store: MemoryStore, hf_token: str):
         return "No web results found."
 
     def search_images(query: str) -> str:
-        """Search for real public photos/images (Wikipedia/Wikimedia first for cloud reliability, DuckDuckGo fallback)."""
+        """Search for real web photos (Tavily first, Wikipedia/Wikimedia fallback, DuckDuckGo last)."""
         lines = []
-        headers = {"User-Agent": "GOOGLY-Personal-AI/1.0 (https://github.com/Soham-Bose-IT/GOOGLY)"}
-        try:
-            resp = requests.get(
-                "https://en.wikipedia.org/w/api.php",
-                params={
-                    "action": "query",
-                    "generator": "search",
-                    "gsrsearch": query,
-                    "gsrlimit": 4,
-                    "prop": "pageimages|info",
-                    "piprop": "thumbnail",
-                    "pithumbsize": 900,
-                    "inprop": "url",
-                    "format": "json",
-                },
-                headers=headers,
-                timeout=10,
-            )
-            if resp.ok:
-                pages = resp.json().get("query", {}).get("pages", {})
-                ordered = sorted(pages.values(), key=lambda x: x.get("index", 999))
-                for page in ordered:
-                    img_url = (page.get("thumbnail", {}) or {}).get("source", "").strip()
-                    title = (page.get("title") or query).strip()
-                    page_url = (page.get("fullurl") or "").strip()
-                    if img_url and "svg" not in img_url.lower():
-                        md = "!" + "[" + title + "](" + img_url + ")"
-                        lines.append(f"{len(lines) + 1}. {md}\nSource: {page_url}")
-                    if len(lines) >= 3:
-                        break
-            if lines:
-                print(f"[search_images] Wikipedia returned {len(lines)} image(s) for {query!r}", flush=True)
-                return "\n\n".join(lines)
-            print(f"[search_images] Wikipedia returned 0 images (HTTP {resp.status_code}) for {query!r}", flush=True)
-        except Exception as exc:
-            print(f"[search_images] Wikipedia error for {query!r}: {exc}", flush=True)
+        # 1. Tavily Web Images (best for both famous and trending/viral figures)
         tavily_key = os.environ.get("TAVILY_API_KEY", "").strip()
         if tavily_key:
             try:
@@ -591,8 +556,48 @@ def build_tools(store: MemoryStore, hf_token: str):
                 print(f"[search_images] Tavily returned 0 images (HTTP {t_resp.status_code}) for {query!r}", flush=True)
             except Exception as exc:
                 print(f"[search_images] Tavily image error for {query!r}: {exc}", flush=True)
+
+        # 2. Wikipedia/Wikimedia fallback
+        headers = {"User-Agent": "GOOGLY-Personal-AI/1.0 (https://github.com/Soham-Bose-IT/GOOGLY)"}
         try:
-            with DDGS() as ddgs:
+            resp = requests.get(
+                "https://en.wikipedia.org/w/api.php",
+                params={
+                    "action": "query",
+                    "generator": "search",
+                    "gsrsearch": query,
+                    "gsrlimit": 4,
+                    "prop": "pageimages|info",
+                    "piprop": "thumbnail",
+                    "pithumbsize": 900,
+                    "inprop": "url",
+                    "format": "json",
+                },
+                headers=headers,
+                timeout=10,
+            )
+            if resp.ok:
+                pages = resp.json().get("query", {}).get("pages", {})
+                ordered = sorted(pages.values(), key=lambda x: x.get("index", 999))
+                for page in ordered:
+                    img_url = (page.get("thumbnail", {}) or {}).get("source", "").strip()
+                    title = (page.get("title") or query).strip()
+                    page_url = (page.get("fullurl") or "").strip()
+                    if img_url and "svg" not in img_url.lower():
+                        md = "!" + "[" + title + "](" + img_url + ")"
+                        lines.append(f"{len(lines) + 1}. {md}\nSource: {page_url}")
+                    if len(lines) >= 3:
+                        break
+                if lines:
+                    print(f"[search_images] Wikipedia returned {len(lines)} image(s) for {query!r}", flush=True)
+                    return "\n\n".join(lines)
+            print(f"[search_images] Wikipedia returned 0 images (HTTP {resp.status_code}) for {query!r}", flush=True)
+        except Exception as exc:
+            print(f"[search_images] Wikipedia error for {query!r}: {exc}", flush=True)
+
+        # 3. DuckDuckGo last fallback
+        try:
+            with DDGS(timeout=6) as ddgs:
                 results = list(ddgs.images(query, max_results=6))
             for r in results:
                 title = (r.get("title") or query).strip()
