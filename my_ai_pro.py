@@ -561,7 +561,36 @@ def build_tools(store: MemoryStore, hf_token: str):
             print(f"[search_images] Wikipedia returned 0 images (HTTP {resp.status_code}) for {query!r}", flush=True)
         except Exception as exc:
             print(f"[search_images] Wikipedia error for {query!r}: {exc}", flush=True)
-
+        tavily_key = os.environ.get("TAVILY_API_KEY", "").strip()
+        if tavily_key:
+            try:
+                t_resp = requests.post(
+                    "https://api.tavily.com/search",
+                    json={
+                        "api_key": tavily_key,
+                        "query": query,
+                        "search_depth": "basic",
+                        "include_images": True,
+                        "max_results": 5,
+                    },
+                    timeout=10,
+                )
+                if t_resp.ok:
+                    for item in t_resp.json().get("images", []) or []:
+                        img_url = (item.get("url", "") if isinstance(item, dict) else str(item)).strip()
+                        low = img_url.lower()
+                        if not img_url.startswith("http") or "svg" in low or "ytimg.com" in low or "youtube.com" in low:
+                            continue
+                        md = "!" + "[" + query + "](" + img_url + ")"
+                        lines.append(f"{len(lines) + 1}. {md}\nSource: Tavily Web Images")
+                        if len(lines) >= 3:
+                            break
+                    if lines:
+                        print(f"[search_images] Tavily returned {len(lines)} image(s) for {query!r}", flush=True)
+                        return "\n\n".join(lines)
+                print(f"[search_images] Tavily returned 0 images (HTTP {t_resp.status_code}) for {query!r}", flush=True)
+            except Exception as exc:
+                print(f"[search_images] Tavily image error for {query!r}: {exc}", flush=True)
         try:
             with DDGS() as ddgs:
                 results = list(ddgs.images(query, max_results=6))
